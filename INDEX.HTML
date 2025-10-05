@@ -1,0 +1,1078 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Autorización Descuento de Nómina</title>
+    <!-- Carga de Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Estilos personalizados para la aplicación */
+        .signature-pad {
+            border: 2px solid #D1D5DB; /* gray-300 */
+            border-radius: 0.5rem;
+            cursor: crosshair;
+            touch-action: none; /* Previene el scroll en dispositivos táctiles */
+            background-color: white;
+            width: 100%;
+            height: 200px;
+        }
+        /* Oculta columnas en móvil para priorizar datos clave */
+        @media (max-width: 768px) {
+            .table-folio-col, .table-cajero-col, .table-cuotas-col { display: none; }
+        }
+        /* Clase para estado */
+        .status-pendiente { @apply bg-yellow-100 text-yellow-800 font-bold px-2 py-1 rounded-full text-xs; }
+        .status-aprobado { @apply bg-green-100 text-green-800 font-bold px-2 py-1 rounded-full text-xs; }
+        .status-finalizado { @apply bg-blue-100 text-blue-800 font-bold px-2 py-1 rounded-full text-xs; }
+    </style>
+    <!-- Configuración de la fuente Inter para mejor estética -->
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                }
+            }
+        }
+    </script>
+    <!-- Carga de librerías de Firebase -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, onSnapshot, collection, query, addDoc, serverTimestamp, setLogLevel, getDocs, limit, orderBy, updateDoc, where, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // CONSTANTES
+        const DEFAULT_MANAGER_NAME = "JULIÁN DAVID CARREÑO DIAZ";
+        const EMPRESAS = {
+            'UNIÓN MÉDICA DEL NORTE SAS': 'Bogotá',
+            'FUNDACIÓN CMI': 'Bogotá',
+            'GRUPO EXPRESS': 'Bogotá',
+            'EUCLIDES CARREÑO MORA': 'Bogotá'
+        };
+
+        // Inicialización y configuración de Firebase
+        setLogLevel('Debug');
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth, userId = null;
+        let isAuthReady = false;
+        let currentMode = null; // 'register' o 'control'
+        let currentFilterDocument = null; // Filtro de empleado activo
+        
+        // Referencia a la colección principal
+        let registryRef = null;
+
+        // Variables para Modales
+        let approvalCanvas, approvalCtx, isApprovalDrawing = false;
+        let currentDocToApprove = null; // ID del documento para aprobación
+        let currentDocToPay = null; // ID del documento para abono
+        let lastDeductionDate = null; // Fecha de la última deducción para mostrar en la tabla
+
+        if (firebaseConfig) {
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            registryRef = collection(db, `artifacts/${appId}/public/data/discounts_registry`);
+
+            // 1. Manejo de Autenticación
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                } else {
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    } catch (error) {
+                        console.error("Error signing in:", error);
+                    }
+                }
+                isAuthReady = true;
+                
+                if (currentMode) {
+                    document.getElementById('user-id-display').textContent = `ID de Usuario: ${userId || 'Cargando...'}`;
+                }
+                
+                if (db && currentMode === 'register') {
+                    loadInitialFolio();
+                } else if (db && currentMode === 'control') {
+                    listenForAuthorizations();
+                }
+            });
+
+            // 2. Lógica para Generar el Folio (Consecutivo Automático)
+            async function loadInitialFolio() {
+                try {
+                    const q = query(registryRef, orderBy('timestamp', 'desc'), limit(1));
+                    const snapshot = await getDocs(q);
+                    
+                    let nextFolio = 1;
+
+                    if (!snapshot.empty) {
+                        const lastDoc = snapshot.docs[0].data();
+                        const lastFolio = parseInt(lastDoc.folio);
+                        if (!isNaN(lastFolio)) {
+                            nextFolio = lastFolio + 1;
+                        } else {
+                            console.warn("El último folio no era numérico, reiniciando consecutivo a 1.");
+                        }
+                    }
+                    
+                    document.getElementById('folio-display').textContent = `# ${nextFolio.toString().padStart(4, '0')}`;
+                    document.getElementById('current-folio').value = nextFolio; 
+                    document.getElementById('folio-indicator').classList.remove('hidden');
+
+                } catch (error) {
+                    console.error("Error al cargar el folio inicial:", error);
+                    document.getElementById('folio-display').textContent = "Error al cargar el folio.";
+                    document.getElementById('folio-indicator').classList.add('bg-red-500');
+                }
+            }
+            
+            // 3. Función para escuchar el Registro de Descuentos (Control)
+            window.listenForAuthorizations = (documentId = null) => {
+                if (!isAuthReady || !db) return;
+
+                currentFilterDocument = documentId;
+                let q = query(registryRef, orderBy('timestamp', 'desc'));
+
+                if (documentId) {
+                    // Si se pasa un ID, filtramos por documento
+                    q = query(registryRef, where('documentId', '==', documentId), orderBy('timestamp', 'desc'));
+                    document.getElementById('control-title').textContent = `Historial para C.C. ${documentId}`;
+                    document.getElementById('clear-filter-btn').classList.remove('hidden');
+                } else {
+                    // Mostrar todo y restablecer el título
+                    document.getElementById('control-title').textContent = `Historial y Control de Descuentos (Nómina)`;
+                    document.getElementById('clear-filter-btn').classList.add('hidden');
+                }
+
+                onSnapshot(q, (snapshot) => {
+                    const registryList = document.getElementById('registry-list');
+                    if (!registryList) return;
+
+                    registryList.innerHTML = '';
+                    
+                    if (snapshot.empty) {
+                        const colspan = documentId ? 11 : 10; // Colspan actualizado
+                        const message = documentId 
+                            ? `No hay más registros para el documento ${documentId}.`
+                            : 'No hay autorizaciones registradas aún.';
+                        registryList.innerHTML = `<tr><td colspan="${colspan}" class="p-4 text-center text-gray-500">${message}</td></tr>`;
+                        return;
+                    }
+
+                    snapshot.forEach((doc) => {
+                        const data = doc.data();
+                        const docId = doc.id; 
+                        const row = document.createElement('tr');
+                        row.className = 'border-b hover:bg-gray-50 transition duration-150 ease-in-out';
+                        
+                        let status = data.approvalStatus;
+                        let statusClass = 'status-pendiente';
+                        let actionButton = '';
+                        let paymentAction = ''; // Nuevo botón de abono
+
+                        if (data.approvalStatus === 'APROBADO') {
+                            if (data.balance <= 0) {
+                                status = 'FINALIZADO';
+                                statusClass = 'status-finalizado';
+                            } else {
+                                statusClass = 'status-aprobado';
+                                paymentAction = `<button onclick="window.openPaymentModal('${docId}', '${data.employeeName}', ${data.installmentValue}, ${data.installments}, ${data.paidInstallments}, ${data.balance})" class="bg-blue-500 hover:bg-blue-600 text-white font-semibold py-1 px-3 rounded-lg text-xs transition whitespace-nowrap">
+                                    Registrar Abono
+                                </button>`;
+                            }
+                            actionButton = `<button onclick="window.showSignature('${data.managerSignatureData}', 'Firma del Gerente - Aprobado por ${data.managerName}')" class="text-green-600 hover:text-green-800 font-semibold text-xs md:text-sm">
+                                Ver Aprobación
+                            </button>`;
+                        } else {
+                            actionButton = `<button onclick="window.openApprovalModal('${docId}', '${data.employeeName}', '${data.documentId}', '${data.totalValue}', '${data.installments}')" class="bg-indigo-500 hover:bg-indigo-600 text-white font-semibold py-1 px-3 rounded-lg text-xs transition whitespace-nowrap">
+                                Aprobar
+                            </button>`;
+                        }
+                        
+                        const historyButton = documentId ? '' : 
+                            `<button onclick="window.listenForAuthorizations('${data.documentId}')" class="text-blue-600 hover:text-blue-800 font-semibold text-xs md:text-sm whitespace-nowrap">
+                                Ver Historial
+                            </button>`;
+                        
+                        // Cálculo de cuotas y saldos para la tabla
+                        const totalValue = parseFloat(data.totalValue || 0);
+                        const balance = parseFloat(data.balance || totalValue);
+                        const paidInstallments = parseInt(data.paidInstallments || 0);
+                        const remainingInstallments = data.installments - paidInstallments;
+                        
+                        // Cálculo de fecha de finalización (solo si está en curso)
+                        let finishDate = 'N/A';
+                        if (status === 'APROBADO' && remainingInstallments > 0) {
+                            const startDate = new Date(data.discountDate);
+                            // Simulación: Si es mensual, sumar meses. No es preciso sin calendario de pagos real.
+                            const finalDate = new Date(startDate);
+                            finalDate.setMonth(finalDate.getMonth() + remainingInstallments);
+                            finishDate = finalDate.toLocaleDateString('es-CO', { year: 'numeric', month: 'short', day: 'numeric' });
+                        } else if (status === 'FINALIZADO' && data.lastDeductionDate) {
+                            // Usar la fecha de la última deducción como fecha de finalización real
+                            const deductionDate = new Date(data.lastDeductionDate + 'T00:00:00'); // Convertir a fecha local
+                            finishDate = deductionDate.toLocaleDateString('es-CO'); 
+                        }
+                        
+                        // Formato de la última fecha de deducción
+                        const lastDeductionDisplay = data.lastDeductionDate ? 
+                            new Date(data.lastDeductionDate + 'T00:00:00').toLocaleDateString('es-CO') 
+                            : 'N/A';
+
+
+                        row.innerHTML = `
+                            <td class="table-folio-col p-4 text-sm font-medium text-gray-900">${data.folio.toString().padStart(4, '0') || 'N/A'}</td>
+                            <td class="table-cajero-col p-4 text-sm text-indigo-600 font-medium">${data.cajeroName || 'Anónimo'}</td>
+                            <td class="p-4 text-sm text-gray-700 font-semibold">
+                                ${data.employeeName}
+                                <div class="text-xs text-gray-500 mt-0.5">${data.documentId}</div>
+                            </td>
+                            <td class="p-4 text-sm text-gray-700">$${totalValue.toLocaleString('es-CO')}</td>
+                            <td class="p-4 text-sm font-bold text-red-600">$${balance.toLocaleString('es-CO')}</td>
+                            <td class="table-cuotas-col p-4 text-sm text-gray-700 text-center">
+                                ${paidInstallments} / ${data.installments}
+                                <div class="text-xs text-gray-500 mt-0.5">${remainingInstallments} restantes</div>
+                            </td>
+                            <td class="p-4 text-sm text-gray-700 font-medium text-center">
+                                ${lastDeductionDisplay}
+                            </td>
+                            <td class="p-4 text-sm text-gray-700 font-medium text-center">
+                                ${finishDate}
+                            </td>
+                            <td class="p-4 text-sm">
+                                <span class="${statusClass}">${status}</span>
+                            </td>
+                            <td class="p-4 text-sm text-gray-700 space-y-2 flex flex-col items-start justify-center">
+                                ${historyButton}
+                            </td>
+                            <td class="p-4 text-sm text-gray-700 space-y-2 flex flex-col items-start justify-center">
+                                <button onclick="window.showSignature('${data.signatureData}', 'Firma del Empleado')" class="text-indigo-600 hover:text-indigo-900 font-semibold text-xs md:text-sm">Ver Firma Emp.</button>
+                                ${actionButton}
+                                ${paymentAction}
+                            </td>
+                        `;
+                        registryList.appendChild(row);
+                    });
+                }, (error) => {
+                    console.error("Error al escuchar autorizaciones:", error);
+                    const registryList = document.getElementById('registry-list');
+                    if (registryList) {
+                        registryList.innerHTML = '<tr><td colspan="11" class="p-4 text-center text-red-500">Error al cargar el registro.</td></tr>';
+                    }
+                });
+            }
+            
+            // Función para limpiar el filtro de historial
+            window.clearHistoryFilter = () => {
+                window.listenForAuthorizations(null);
+            };
+
+            // 4. Lógica del Formulario de Autorización (Cajero)
+            let canvas, ctx, isDrawing = false;
+            let vrTotalInput, nCuotasInput, vrCuotaInput; 
+
+            window.updateCompanyCity = () => {
+                const companyName = document.getElementById('empresa').value;
+                const cityInput = document.getElementById('ciudad_empresa');
+                
+                if (companyName) {
+                    cityInput.value = 'Bogotá';
+                } else {
+                    cityInput.value = ''; 
+                }
+            }
+            
+            window.calculateInstallmentValue = () => {
+                const totalValue = parseFloat(vrTotalInput.value);
+                const installments = parseInt(nCuotasInput.value);
+
+                if (totalValue > 0 && installments > 0) {
+                    const installmentValue = totalValue / installments;
+                    vrCuotaInput.value = installmentValue.toFixed(2);
+                } else if (vrCuotaInput.value !== "") {
+                     vrCuotaInput.value = ""; 
+                }
+            }
+
+            // Copiar texto del documento al portapapeles
+            window.copyDocumentToClipboard = (text) => {
+                const textarea = document.createElement('textarea');
+                textarea.value = text;
+                textarea.style.position = 'fixed'; 
+                textarea.style.opacity = 0; 
+                document.body.appendChild(textarea);
+                textarea.focus();
+                textarea.select();
+                
+                try {
+                    const successful = document.execCommand('copy');
+                    if (successful) {
+                        return true;
+                    } else {
+                        console.warn('Copia fallida con execCommand.');
+                        return false;
+                    }
+                } catch (err) {
+                    console.error('Error al intentar copiar:', err);
+                    return false;
+                } finally {
+                    document.body.removeChild(textarea);
+                }
+            }
+
+            // Lógica de dibujo común para ambos canvas (Empleado y Gerente)
+            function setupDrawingEvents(c, context, isDrawingVar) {
+                function startDrawing(e) {
+                    isDrawingVar = true;
+                    context.beginPath();
+                    const rect = c.getBoundingClientRect();
+                    const x = (e.clientX || e.pageX) - rect.left;
+                    const y = (e.clientY || e.pageY) - rect.top;
+                    context.moveTo(x, y);
+                }
+
+                function stopDrawing() {
+                    isDrawingVar = false;
+                }
+
+                function draw(e) {
+                    if (!isDrawingVar) return;
+                    const rect = c.getBoundingClientRect();
+                    const x = (e.clientX || e.pageX) - rect.left;
+                    const y = (e.clientY || e.pageY) - rect.top;
+                    context.lineTo(x, y);
+                    context.stroke();
+                }
+
+                function handleResize() {
+                    const rect = c.getBoundingClientRect();
+                    c.width = rect.width;
+                    c.height = rect.height;
+                    context.lineWidth = 3;
+                    context.lineCap = 'round';
+                    context.strokeStyle = 'black';
+                }
+                
+                handleResize();
+
+                c.addEventListener('mousedown', startDrawing);
+                c.addEventListener('mouseup', stopDrawing);
+                c.addEventListener('mousemove', draw);
+                
+                c.addEventListener('touchstart', (e) => {
+                    e.preventDefault(); 
+                    startDrawing(e.touches[0]);
+                });
+                c.addEventListener('touchend', stopDrawing);
+                c.addEventListener('touchmove', (e) => {
+                    e.preventDefault(); 
+                    draw(e.touches[0]);
+                });
+                
+                return { startDrawing: startDrawing, stopDrawing: stopDrawing, draw: draw, handleResize: handleResize, isDrawingVar: isDrawingVar };
+            }
+
+
+            document.addEventListener('DOMContentLoaded', () => {
+                const empresaSelect = document.getElementById('empresa');
+                if (empresaSelect) {
+                    let defaultOption = document.createElement('option');
+                    defaultOption.value = "";
+                    defaultOption.textContent = "-- Elija una empresa --";
+                    defaultOption.disabled = true;
+                    defaultOption.selected = true;
+                    empresaSelect.appendChild(defaultOption);
+
+                    for (const name in EMPRESAS) {
+                        const option = document.createElement('option');
+                        option.value = name;
+                        option.textContent = name;
+                        empresaSelect.appendChild(option);
+                    }
+                }
+                
+                if (document.getElementById('authorizationForm')) {
+                    canvas = document.getElementById('signatureCanvas');
+                    ctx = canvas.getContext('2d');
+                    
+                    vrTotalInput = document.getElementById('vr_total');
+                    nCuotasInput = document.getElementById('n_cuotas');
+                    vrCuotaInput = document.getElementById('vr_cuota');
+
+                    vrTotalInput.addEventListener('input', window.calculateInstallmentValue);
+                    nCuotasInput.addEventListener('input', window.calculateInstallmentValue);
+                    
+                    document.getElementById('authorizationForm').addEventListener('submit', handleFormSubmit);
+
+                    const { handleResize } = setupDrawingEvents(canvas, ctx, isDrawing);
+                    window.addEventListener('resize', handleResize); // Aplicar resize solo al canvas principal
+
+                    document.getElementById('clearSignature').addEventListener('click', () => {
+                        ctx.clearRect(0, 0, canvas.width, canvas.height);
+                    });
+                }
+                
+                // Inicialización del Canvas de Aprobación (Gerente)
+                approvalCanvas = document.getElementById('approvalSignatureCanvas');
+                if (approvalCanvas) {
+                    approvalCtx = approvalCanvas.getContext('2d');
+                    const { handleResize: handleApprovalResize } = setupDrawingEvents(approvalCanvas, approvalCtx, isApprovalDrawing);
+                    window.addEventListener('resize', handleApprovalResize);
+                    
+                    document.getElementById('clearApprovalSignature').addEventListener('click', () => {
+                        approvalCtx.clearRect(0, 0, approvalCanvas.width, approvalCanvas.height);
+                    });
+
+                    document.getElementById('approvalForm').addEventListener('submit', handleApprovalSubmit);
+                }
+                
+                // Inicialización del Formulario de Abono (Nómina)
+                const paymentForm = document.getElementById('paymentForm');
+                if (paymentForm) {
+                    document.getElementById('paymentInstallments').addEventListener('input', window.calculatePaymentAmount);
+                    paymentForm.addEventListener('submit', handlePaymentSubmit);
+                    window.calculatePaymentAmount(); // Carga inicial
+                }
+
+            });
+
+
+            // 5. Función de Manejo de Envío del Formulario (Cajero)
+            async function handleFormSubmit(e) {
+                e.preventDefault();
+                
+                const submitBtn = document.getElementById('submitBtn');
+                const originalText = submitBtn.textContent;
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'Guardando...';
+
+                const form = e.target;
+                const folioNumber = parseInt(form['current-folio'].value);
+                const cajeroName = form['cajero_name'].value; 
+
+                if (!cajeroName) {
+                    window.showMessage('Error: Debes ingresar tu Nombre de Cajero para continuar.', 'error');
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = originalText;
+                    return;
+                }
+                
+                const signatureData = canvas.toDataURL();
+                if (signatureData === canvas.toDataURL('image/png', {backgroundColor: '#FFFFFF'})) {
+                    window.showMessage('Error: El empleado debe firmar digitalmente.', 'error');
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = originalText;
+                    return;
+                }
+                
+                const totalValue = parseFloat(form['vr_total'].value);
+                const installments = parseInt(form['n_cuotas'].value);
+                const installmentValue = parseFloat(form['vr_cuota'].value); 
+
+                const data = {
+                    folio: folioNumber, 
+                    cajeroName: form['cajero_name'].value,
+                    employeeName: form['nombre'].value,
+                    documentId: form['documento'].value,
+                    expeditionPlace: form['lugar_expedicion'].value,
+                    companyName: form['empresa'].value, 
+                    companyCity: form['ciudad_empresa'].value, 
+                    discountType: form['tipo_descuento'].value,
+                    totalValue: totalValue,
+                    installments: installments,
+                    installmentValue: installmentValue,
+                    concept: form['concepto'].value,
+                    discountDate: form['fecha_descuento'].value,
+                    paymentForm: form['forma_pago'].value,
+                    liquidateAuthorization: form['autoriza_liquidacion'].checked ? 'SI' : 'NO',
+                    signatureData: signatureData,
+                    approvalStatus: 'PENDIENTE', 
+                    managerName: null,
+                    managerSignatureData: null,
+                    // Nuevos campos para el seguimiento de saldo
+                    balance: totalValue, 
+                    paidInstallments: 0,
+                    lastDeductionDate: null, // Nuevo campo para la fecha del último descuento
+                    timestamp: serverTimestamp()
+                };
+
+                const documentText = `
+AUTORIZACIÓN DESCUENTO DE NÓMINA
+
+Cuenta N° ${data.folio.toString().padStart(4, '0')}
+
+Señores
+${data.companyName}
+${data.companyCity}
+
+Asunto: Autorización descuento
+
+Yo ${data.employeeName}, con documento de identidad N° ${data.documentId}, expedida en ${data.expeditionPlace}, autorizo descontar de mi(s) ${data.discountType}. el valor total de $${data.totalValue.toLocaleString('es-CO')}, en ${data.installments} cuota(s) de $${data.installmentValue.toLocaleString('es-CO')}, por concepto de ${data.concept} a partir del ${data.discountDate}, los descuentos se harán de forma ${data.paymentForm}.
+
+Igualmente ${data.liquidateAuthorization} autorizo, en caso de ser retirado por cualquier causa de la Institución autorizo descontar de mis prestaciones sociales o de mi liquidación el saldo de la deuda.
+
+Para constancia se firma en la ciudad de ${data.companyCity}, el día ${new Date().toLocaleDateString('es-CO', { year: 'numeric', month: 'long', day: 'numeric' })}
+
+
+_________________________
+${data.employeeName}
+${data.documentId} de ${data.expeditionPlace}
+
+_________________________
+Firma y Aprobación de Gerencia
+            `.trim();
+            
+            data.documentText = documentText;
+
+            try {
+                await addDoc(registryRef, data);
+
+                document.getElementById('current-folio').value = folioNumber + 1;
+                document.getElementById('folio-display').textContent = `# ${(folioNumber + 1).toString().padStart(4, '0')}`;
+
+                const copied = window.copyDocumentToClipboard(documentText);
+                const copyMessage = copied 
+                    ? `El texto del documento (Folio ${data.folio.toString().padStart(4, '0')}) ha sido copiado al portapapeles. ¡Recuerda que debe ser APROBADO por Gerencia!`
+                    : '¡Éxito! Autorización registrada como PENDIENTE. (No se pudo copiar el texto, usa el botón "Ver Doc").';
+
+                const savedCajeroName = form['cajero_name'].value;
+                form.reset();
+                form['cajero_name'].value = savedCajeroName; 
+                
+                ctx.clearRect(0, 0, canvas.width, canvas.height); 
+                window.showMessage(copyMessage, 'success');
+                window.updateCompanyCity(); 
+
+            } catch (error) {
+                console.error("Error saving document:", error);
+                window.showMessage('Error al guardar la autorización. Intenta de nuevo.', 'error');
+            } finally {
+                submitBtn.disabled = false;
+                submitBtn.textContent = originalText;
+            }
+        }
+
+        // 6. Lógica de Aprobación de Gerencia
+        window.openApprovalModal = (docId, employeeName, docIdNumber, totalValue, installments) => {
+            currentDocToApprove = docId;
+            document.getElementById('approvalEmployeeInfo').textContent = 
+                `${employeeName} (C.C. ${docIdNumber}) - $${parseFloat(totalValue).toLocaleString('es-CO')} en ${installments} cuotas.`;
+            
+            // Establecer el nombre predeterminado del gerente al abrir el modal
+            document.getElementById('managerName').value = DEFAULT_MANAGER_NAME;
+
+            approvalCtx.clearRect(0, 0, approvalCanvas.width, approvalCanvas.height); 
+            document.getElementById('approvalModal').classList.remove('hidden');
+        }
+
+        async function handleApprovalSubmit(e) {
+            e.preventDefault();
+            
+            const submitBtn = document.getElementById('approvalSubmitBtn');
+            const originalText = submitBtn.textContent;
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Aprobando...';
+
+            const managerName = document.getElementById('managerName').value;
+            const approvalSignatureData = approvalCanvas.toDataURL();
+            
+            if (!managerName || approvalSignatureData === approvalCanvas.toDataURL('image/png', {backgroundColor: '#FFFFFF'})) {
+                window.showMessage('Error: Gerente/Aprobador debe ingresar nombre y firma.', 'error');
+                submitBtn.disabled = false;
+                submitBtn.textContent = originalText;
+                return;
+            }
+
+            try {
+                const docRef = doc(db, registryRef.id, currentDocToApprove);
+                await updateDoc(docRef, {
+                    approvalStatus: 'APROBADO',
+                    managerName: managerName,
+                    managerSignatureData: approvalSignatureData,
+                    approvalTimestamp: serverTimestamp()
+                });
+
+                window.showMessage(`¡Éxito! Descuento para ${managerName} ha sido APROBADO.`, 'success');
+                window.closeModal('approvalModal');
+            } catch (error) {
+                console.error("Error approving document:", error);
+                window.showMessage('Error al aprobar el documento. Intenta de nuevo.', 'error');
+            } finally {
+                submitBtn.disabled = false;
+                submitBtn.textContent = originalText;
+            }
+        }
+        
+        // 7. Lógica de Gestión de Abonos (Nómina) - ACTUALIZADA
+        window.openPaymentModal = (docId, employeeName, installmentValue, totalInstallments, paidInstallments, balance) => {
+            currentDocToPay = docId;
+            const remaining = totalInstallments - paidInstallments;
+            
+            document.getElementById('paymentEmployeeInfo').textContent = 
+                `${employeeName} | Valor Cuota: $${installmentValue.toLocaleString('es-CO')} | Cuotas Pendientes: ${remaining}`;
+            document.getElementById('currentBalanceDisplay').textContent = `Saldo Actual: $${balance.toLocaleString('es-CO')}`;
+            document.getElementById('installmentValueHidden').value = installmentValue;
+            document.getElementById('currentBalanceHidden').value = balance;
+            document.getElementById('totalInstallmentsHidden').value = totalInstallments;
+            document.getElementById('paidInstallmentsHidden').value = paidInstallments;
+            
+            // Limitar cuotas a pagar al máximo restante
+            document.getElementById('paymentInstallments').max = remaining;
+            document.getElementById('paymentInstallments').value = 1; // Default a 1 cuota
+            
+            window.calculatePaymentAmount(); // Recalcula al abrir
+            
+            window.closeModal('documentModal');
+            window.closeModal('signatureModal');
+            document.getElementById('paymentModal').classList.remove('hidden');
+        }
+        
+        window.calculatePaymentAmount = () => {
+            const numCuotas = parseInt(document.getElementById('paymentInstallments').value) || 0;
+            const valCuota = parseFloat(document.getElementById('installmentValueHidden').value) || 0;
+            const amount = numCuotas * valCuota;
+            document.getElementById('paymentAmountDisplay').textContent = `$${amount.toLocaleString('es-CO', { minimumFractionDigits: 2 })}`;
+        }
+        
+        async function handlePaymentSubmit(e) {
+            e.preventDefault();
+            
+            const submitBtn = document.getElementById('paymentSubmitBtn');
+            const originalText = submitBtn.textContent;
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Procesando Abono...';
+            
+            const numCuotasAbonadas = parseInt(document.getElementById('paymentInstallments').value);
+            const installmentValue = parseFloat(document.getElementById('installmentValueHidden').value);
+            const currentBalance = parseFloat(document.getElementById('currentBalanceHidden').value);
+            const paidInstallments = parseInt(document.getElementById('paidInstallmentsHidden').value);
+            const totalInstallments = parseInt(document.getElementById('totalInstallmentsHidden').value);
+            const paymentDate = document.getElementById('paymentDate').value; // OBTENEMOS LA FECHA DEL DESCUENTO
+            
+            if (!paymentDate) {
+                window.showMessage('Error: La fecha de descuento (nómina) es obligatoria.', 'error');
+                submitBtn.disabled = false;
+                submitBtn.textContent = originalText;
+                return;
+            }
+
+            if (numCuotasAbonadas <= 0) {
+                window.showMessage('Error: Debes ingresar al menos 1 cuota abonada.', 'error');
+                submitBtn.disabled = false;
+                submitBtn.textContent = originalText;
+                return;
+            }
+
+            const paymentAmount = numCuotasAbonadas * installmentValue;
+            let newBalance = currentBalance - paymentAmount;
+            let newPaidInstallments = paidInstallments + numCuotasAbonadas;
+            
+            // Ajuste final si el abono excede el saldo restante (lo deja en 0)
+            if (newBalance < 0) {
+                newBalance = 0;
+            }
+
+            let newStatus = 'APROBADO';
+            if (newBalance <= 0 || newPaidInstallments >= totalInstallments) {
+                newStatus = 'FINALIZADO';
+                newPaidInstallments = totalInstallments; // Asegurar que no exceda el total
+                newBalance = 0; // Asegurar saldo en 0
+            }
+
+
+            try {
+                const docRef = doc(db, registryRef.id, currentDocToPay);
+                await updateDoc(docRef, {
+                    balance: newBalance,
+                    paidInstallments: newPaidInstallments,
+                    approvalStatus: newStatus,
+                    lastDeductionDate: paymentDate, // Guardamos la fecha del último descuento
+                    lastPaymentTimestamp: serverTimestamp() // Marcar fecha del registro en el sistema
+                });
+
+                window.showMessage(`¡Abono registrado! ${numCuotasAbonadas} cuotas descontadas con fecha ${paymentDate}. Saldo restante: $${newBalance.toLocaleString('es-CO')}.`, 'success');
+                window.closeModal('paymentModal');
+            } catch (error) {
+                console.error("Error al registrar abono:", error);
+                window.showMessage('Error al registrar el abono. Intenta de nuevo.', 'error');
+            } finally {
+                submitBtn.disabled = false;
+                submitBtn.textContent = originalText;
+            }
+        }
+        
+        
+        // 8. Funciones para Modales (Reemplazo de alert())
+        window.showMessage = (message, type) => {
+            const modal = document.getElementById('messageModal');
+            const messageEl = document.getElementById('modalMessage');
+            messageEl.textContent = message;
+            
+            const color = type === 'success' ? 'bg-green-500' : 'bg-red-500';
+            const icon = type === 'success' ? `
+                <svg class="w-8 h-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+            ` : `
+                <svg class="w-8 h-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+            `;
+
+            document.getElementById('modalIcon').innerHTML = icon;
+
+            modal.className = `fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900 bg-opacity-50`;
+            const content = document.getElementById('modalContent');
+            content.className = `p-6 rounded-xl shadow-2xl max-w-sm w-full flex items-center ${color}`;
+            
+            modal.classList.remove('hidden');
+
+            setTimeout(() => {
+                modal.classList.add('hidden');
+            }, 8000); 
+
+        }
+
+        window.showDocument = (documentHtml) => {
+            document.getElementById('documentContent').innerHTML = documentHtml;
+            document.getElementById('documentModal').classList.remove('hidden');
+        }
+
+        window.showSignature = (signatureData, title = 'Firma') => {
+            document.getElementById('signatureModalTitle').textContent = title;
+            document.getElementById('signatureImage').src = signatureData;
+            document.getElementById('signatureModal').classList.remove('hidden');
+        }
+
+        window.closeModal = (id) => {
+            document.getElementById(id).classList.add('hidden');
+        }
+        
+        // 9. Lógica de Selección de Modo de Operación
+        window.setMode = (mode) => {
+            currentMode = mode;
+            document.getElementById('mode-selector').classList.add('hidden');
+            document.getElementById('main-container').classList.remove('hidden');
+            
+            const registerPanel = document.getElementById('register-panel');
+            const controlPanel = document.getElementById('control-panel');
+            const header = document.getElementById('main-header');
+
+            if (mode === 'register') {
+                registerPanel.classList.remove('hidden');
+                controlPanel.classList.add('hidden');
+                header.classList.remove('lg:grid-cols-2');
+                header.classList.add('grid-cols-1');
+                if (db) loadInitialFolio();
+            } else if (mode === 'control') {
+                registerPanel.classList.add('hidden');
+                controlPanel.classList.remove('hidden');
+                header.classList.remove('lg:grid-cols-2');
+                header.classList.add('grid-cols-1');
+                if (db) window.listenForAuthorizations(); 
+            }
+            
+            document.getElementById('user-id-display').textContent = `ID de Usuario: ${userId || 'Cargando...'}`;
+        }
+
+
+    </script>
+</head>
+<body class="bg-gray-50 font-sans">
+
+    <!-- Modales de Mensaje, Documento, Firma (Inalterados) -->
+    
+    <div id="messageModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div id="modalContent" class="bg-green-500 p-6 rounded-xl shadow-2xl max-w-sm w-full flex items-center">
+            <div id="modalIcon" class="mr-3 flex-shrink-0"></div>
+            <p id="modalMessage" class="text-lg font-semibold text-white"></p>
+        </div>
+    </div>
+    
+    <!-- Modal para ver el Documento -->
+    <div id="documentModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900 bg-opacity-75">
+        <div class="bg-white p-6 rounded-2xl shadow-2xl max-w-xl w-full h-4/5 overflow-y-auto relative">
+            <button onclick="window.closeModal('documentModal')" class="absolute top-4 right-4 text-gray-400 hover:text-gray-800 transition">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+            <h2 class="text-xl font-bold mb-4 border-b pb-2 text-indigo-700">Documento de Autorización</h2>
+            <pre id="documentContent" class="whitespace-pre-wrap text-sm leading-relaxed font-mono text-gray-700"></pre>
+        </div>
+    </div>
+
+    <!-- Modal para ver la Firma (Empleado/Gerente) -->
+    <div id="signatureModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900 bg-opacity-75">
+        <div class="bg-white p-6 rounded-2xl shadow-2xl max-w-lg w-full relative">
+            <button onclick="window.closeModal('signatureModal')" class="absolute top-4 right-4 text-gray-400 hover:text-gray-800 transition">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+            <h2 id="signatureModalTitle" class="text-xl font-bold mb-4 border-b pb-2 text-indigo-700">Firma</h2>
+            <img id="signatureImage" src="" alt="Firma del Empleado" class="w-full h-auto border border-gray-300 rounded-md">
+        </div>
+    </div>
+
+    <!-- Modal de Aprobación de Gerencia -->
+    <div id="approvalModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900 bg-opacity-75">
+        <div class="bg-white p-8 rounded-2xl shadow-2xl max-w-lg w-full relative">
+            <button onclick="window.closeModal('approvalModal')" class="absolute top-4 right-4 text-gray-400 hover:text-gray-800 transition">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+            <h2 class="text-2xl font-bold mb-2 text-green-700">Aprobación de Gerencia</h2>
+            <p class="text-gray-600 mb-4">Confirma la aprobación de este descuento.</p>
+
+            <div class="bg-indigo-50 p-3 rounded-lg mb-4 text-sm font-semibold text-gray-800">
+                <p id="approvalEmployeeInfo"></p>
+            </div>
+
+            <form id="approvalForm">
+                <label for="managerName" class="block mb-4">
+                    <span class="text-sm font-medium text-gray-700">Nombre del Gerente/Aprobador</span>
+                    <input type="text" id="managerName" name="managerName" placeholder="Nombre completo" required
+                        class="mt-1 w-full p-3 border border-gray-300 rounded-lg focus:ring-green-500 focus:border-green-500">
+                </label>
+
+                <h3 class="font-semibold text-gray-700 border-b pb-1 pt-2">Firma Digital del Gerente (Obligatorio)</h3>
+                <canvas id="approvalSignatureCanvas" class="signature-pad my-4 shadow-inner"></canvas>
+                <button type="button" id="clearApprovalSignature" class="w-full py-2 px-4 bg-red-500 text-white font-semibold rounded-lg hover:bg-red-600 transition duration-200 shadow-md mb-4">
+                    Borrar Firma
+                </button>
+
+                <button type="submit" id="approvalSubmitBtn" class="w-full py-3 bg-green-600 text-white font-bold text-lg rounded-xl hover:bg-green-700 transition duration-200 shadow-lg">
+                    Confirmar Aprobación
+                </button>
+            </form>
+        </div>
+    </div>
+    
+    <!-- Modal de Registro de Abono (NUEVO) -->
+    <div id="paymentModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900 bg-opacity-75">
+        <div class="bg-white p-8 rounded-2xl shadow-2xl max-w-lg w-full relative">
+            <button onclick="window.closeModal('paymentModal')" class="absolute top-4 right-4 text-gray-400 hover:text-gray-800 transition">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+            <h2 class="text-2xl font-bold mb-2 text-blue-700">Registro de Abono (Nómina)</h2>
+            <p class="text-gray-600 mb-4">Ingrese la cantidad de cuotas y la fecha en que se realizó el descuento.</p>
+
+            <div class="bg-blue-50 p-3 rounded-lg mb-4 text-sm font-semibold text-gray-800 space-y-1">
+                <p id="paymentEmployeeInfo"></p>
+                <p id="currentBalanceDisplay" class="text-lg font-extrabold"></p>
+            </div>
+            
+            <form id="paymentForm">
+                <!-- Campos Ocultos de Cálculo -->
+                <input type="hidden" id="installmentValueHidden">
+                <input type="hidden" id="currentBalanceHidden">
+                <input type="hidden" id="totalInstallmentsHidden">
+                <input type="hidden" id="paidInstallmentsHidden">
+
+                <label for="paymentDate" class="block mb-4">
+                    <span class="text-sm font-medium text-gray-700">Fecha de Descuento (Nómina)</span>
+                    <input type="date" id="paymentDate" name="paymentDate" required
+                        class="mt-1 w-full p-3 border border-blue-400 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-xl">
+                </label>
+
+                <label for="paymentInstallments" class="block mb-4">
+                    <span class="text-sm font-medium text-gray-700">N° de Cuotas Abonadas/Descontadas</span>
+                    <input type="number" id="paymentInstallments" name="paymentInstallments" placeholder="1" required min="1" oninput="window.calculatePaymentAmount()"
+                        class="mt-1 w-full p-3 border border-blue-400 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-center text-xl font-bold">
+                </label>
+                
+                <p class="text-md font-medium text-gray-700 text-center">
+                    Valor Total del Abono: <span id="paymentAmountDisplay" class="font-extrabold text-blue-600 text-2xl ml-2">$0.00</span>
+                </p>
+
+
+                <button type="submit" id="paymentSubmitBtn" class="mt-6 w-full py-3 bg-blue-600 text-white font-bold text-lg rounded-xl hover:bg-blue-700 transition duration-200 shadow-lg">
+                    Confirmar Abono y Actualizar Saldo
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <!-- PANTALLA DE SELECCIÓN DE MODO -->
+    <div id="mode-selector" class="flex flex-col items-center justify-center min-h-screen p-4 bg-gray-100">
+        <div class="bg-white p-8 rounded-2xl shadow-2xl max-w-md w-full text-center">
+            <h1 class="text-3xl font-extrabold text-indigo-700 mb-4">Selección de Modo de Operación</h1>
+            <p class="text-gray-600 mb-8">Por favor, elija su rol para acceder a la funcionalidad específica.</p>
+            
+            <button onclick="window.setMode('register')" class="w-full py-4 px-4 mb-4 bg-green-600 text-white font-bold text-lg rounded-xl hover:bg-green-700 transition duration-200 shadow-lg">
+                👨‍💼 MODO REGISTRO (Cajero)
+            </button>
+            <p class="text-sm text-gray-500 mb-6">Para registrar nuevas autorizaciones y firmas de empleados.</p>
+
+            <button onclick="window.setMode('control')" class="w-full py-4 px-4 bg-indigo-600 text-white font-bold text-lg rounded-xl hover:bg-indigo-700 transition duration-200 shadow-lg">
+                📊 MODO CONTROL (Nómina/Gerencia)
+            </button>
+            <p class="text-sm text-gray-500">Para revisar, aprobar (Gerente) y registrar abonos (Nómina).</p>
+        </div>
+    </div>
+
+
+    <!-- CONTENEDOR PRINCIPAL (OCULTO HASTA SELECCIÓN DE MODO) -->
+    <div id="main-container" class="hidden container mx-auto p-4 md:p-8">
+        <header id="main-header" class="text-center mb-10 grid grid-cols-1">
+            <h1 class="text-3xl font-extrabold text-indigo-700 mb-2">Punto de Servicio: Autorización y Control de Descuentos</h1>
+            <p class="text-gray-600 text-sm" id="user-id-display">ID de Usuario: Cargando...</p>
+        </header>
+
+        <main class="flex justify-center">
+            
+            <!-- Panel 1: Formulario de Autorización (MODO REGISTRO) -->
+            <div id="register-panel" class="w-full max-w-3xl bg-white p-6 md:p-8 rounded-2xl shadow-xl border border-gray-200">
+                <div class="flex justify-between items-center mb-6">
+                    <h2 class="text-2xl font-bold text-gray-800">1. Registrar Nueva Autorización</h2>
+                    <span id="folio-indicator" class="hidden bg-indigo-600 text-white text-xl font-extrabold py-2 px-4 rounded-lg shadow-md">
+                        <span id="folio-display">Cargando...</span>
+                    </span>
+                </div>
+                <form id="authorizationForm">
+                    <!-- Campo Oculto para el Folio -->
+                    <input type="hidden" id="current-folio" name="current-folio" value="">
+
+                    <div class="space-y-4">
+                        <!-- CAMPO DEL CAJERO -->
+                        <h3 class="font-semibold text-red-600 border-b pb-1">Identificación del Cajero</h3>
+                        <label for="cajero_name" class="block">
+                            <span class="text-sm font-medium text-gray-700">Tu Nombre de Cajero/Responsable</span>
+                            <input type="text" id="cajero_name" name="cajero_name" placeholder="Ej: Juan Pérez" required
+                                class="mt-1 w-full p-3 border border-red-400 rounded-lg focus:ring-red-500 focus:border-red-500 bg-red-50">
+                        </label>
+                        
+                        <!-- Campos de la Empresa -->
+                        <h3 class="font-semibold text-indigo-600 border-b pb-1 pt-4">Datos de la Empresa</h3>
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <label for="empresa" class="block">
+                                <span class="text-sm font-medium text-gray-700">Seleccionar Empresa</span>
+                                <select id="empresa" name="empresa" required 
+                                    onchange="window.updateCompanyCity()"
+                                    class="mt-1 w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 bg-white">
+                                    <option value="" disabled selected>-- Elija una empresa --</option>
+                                    <!-- Opciones se insertan vía JavaScript -->
+                                </select>
+                            </label>
+                            <label for="ciudad_empresa" class="block">
+                                <span class="text-sm font-medium text-gray-700">Ciudad de la Empresa (Automático: Bogotá)</span>
+                                <input type="text" id="ciudad_empresa" name="ciudad_empresa" placeholder="Ciudad" required readonly
+                                    class="mt-1 w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 bg-gray-100 cursor-not-allowed">
+                            </label>
+                        </div>
+
+                        <!-- Campos del Empleado -->
+                        <h3 class="font-semibold text-indigo-600 border-b pb-1 pt-4">Datos del Empleado</h3>
+                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                            <input type="text" id="nombre" name="nombre" placeholder="Nombre completo del empleado" required class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                            <input type="text" id="documento" name="documento" placeholder="N° Documento de Identidad" required class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                            <input type="text" id="lugar_expedicion" name="lugar_expedicion" placeholder="Lugar Expedición del Documento" required class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                        </div>
+
+                        <!-- Campos del Descuento -->
+                        <h3 class="font-semibold text-indigo-600 border-b pb-1 pt-4">Detalles del Descuento</h3>
+                        <input type="text" id="concepto" name="concepto" placeholder="Concepto (Ej: Préstamo, Venta de equipo)" required class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                        
+                        <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+                            <label for="vr_total" class="block">
+                                <span class="text-xs font-medium text-gray-500">Vr. Total ($)</span>
+                                <input type="number" step="0.01" id="vr_total" name="vr_total" placeholder="Total" required class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                            </label>
+                            <label for="n_cuotas" class="block">
+                                <span class="text-xs font-medium text-gray-500">N° Cuotas</span>
+                                <input type="number" id="n_cuotas" name="n_cuotas" placeholder="Cuotas" required class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                            </label>
+                            <label for="vr_cuota" class="block">
+                                <span class="text-xs font-medium text-gray-500">Vr. Cuota (Auto calculado)</span>
+                                <input type="number" step="0.01" id="vr_cuota" name="vr_cuota" placeholder="Cuota" required readonly
+                                    class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 bg-gray-100 font-bold">
+                            </label>
+                            <label for="forma_pago" class="block">
+                                <span class="text-xs font-medium text-gray-500">Forma de Descuento</span>
+                                <input type="text" id="forma_pago" name="forma_pago" placeholder="Ej: Deducción de nómina" required class="w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" value="Deducción de nómina">
+                            </label>
+                        </div>
+                        
+                        <p class="text-sm text-indigo-500 -mt-2">
+                            <span class="font-semibold">Nota:</span> El campo "Vr. Cuota" se calcula automáticamente al ingresar el Valor Total y el N° Cuotas.
+                        </p>
+                        
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <label for="fecha_descuento" class="block">
+                                <span class="text-sm font-medium text-gray-700">Fecha de Inicio del Descuento</span>
+                                <input type="date" id="fecha_descuento" name="fecha_descuento" required class="mt-1 w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                            </label>
+                            <label for="tipo_descuento" class="block">
+                                <span class="text-sm font-medium text-gray-700">Tipo de Descuento (Nómina, etc.)</span>
+                                <select id="tipo_descuento" name="tipo_descuento" required class="mt-1 w-full p-3 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 bg-white">
+                                    <option value="Nómina Mensual">Nómina Mensual</option>
+                                    <option value="Nómina Quincenal">Nómina Quincenal</option>
+                                    <option value="Pago Adicional">Pago Adicional</option>
+                                </select>
+                            </label>
+                        </div>
+                        
+                        <!-- Autorización de Liquidación -->
+                        <div class="flex items-center pt-2 p-3 bg-indigo-50 rounded-lg border border-indigo-200">
+                            <input type="checkbox" id="autoriza_liquidacion" name="autoriza_liquidacion" class="h-4 w-4 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500">
+                            <label for="autoriza_liquidacion" class="ml-2 text-sm font-medium text-gray-800">
+                                Autoriza descuento de liquidación por saldo de deuda.
+                            </label>
+                        </div>
+
+                        <!-- Sección de Firma del Empleado -->
+                        <h3 class="font-semibold text-indigo-600 border-b pb-1 pt-4">2. Firma del Empleado (Obligatorio)</h3>
+                        <canvas id="signatureCanvas" class="signature-pad shadow-inner"></canvas>
+                        <button type="button" id="clearSignature" class="w-full py-2 px-4 bg-red-500 text-white font-semibold rounded-lg hover:bg-red-600 transition duration-200 shadow-md">
+                            Borrar Firma
+                        </button>
+                    </div>
+
+                    <button type="submit" id="submitBtn" class="mt-6 w-full py-3 bg-green-600 text-white font-bold text-lg rounded-xl hover:bg-green-700 transition duration-200 shadow-lg hover:shadow-xl">
+                        Registrar y Generar Documento (PENDIENTE de Aprobación)
+                    </button>
+                </form>
+            </div>
+
+            <!-- Panel 2: Control de Descuentos (MODO CONTROL) -->
+            <div id="control-panel" class="w-full max-w-7xl bg-white p-6 md:p-8 rounded-2xl shadow-xl border border-gray-200">
+                <div class="flex justify-between items-center mb-6">
+                    <h2 id="control-title" class="text-2xl font-bold text-gray-800">Historial y Control de Descuentos (Nómina)</h2>
+                    <button id="clear-filter-btn" onclick="window.clearHistoryFilter()" class="hidden bg-red-500 hover:bg-red-600 text-white font-semibold py-2 px-4 rounded-lg text-sm transition">
+                        Limpiar Filtro
+                    </button>
+                </div>
+                
+                <div class="overflow-x-auto rounded-xl border border-gray-200">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-indigo-50">
+                            <tr>
+                                <th class="table-folio-col px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Folio</th>
+                                <th class="table-cajero-col px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Cajero</th>
+                                <th class="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Empleado (CC)</th>
+                                <th class="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Vr. Total</th>
+                                <th class="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider text-red-600">Saldo</th>
+                                <th class="table-cuotas-col px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider text-center">Cuotas (Pagadas/Total)</th>
+                                <th class="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider text-center whitespace-nowrap">Fecha Últ. Desc.</th>
+                                <th class="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider text-center whitespace-nowrap">Fecha Fin Est.</th>
+                                <th class="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Estado</th>
+                                <th class="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider">Historial</th>
+                                <th class="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider whitespace-nowrap">Acción (Gerencia/Nómina)</th>
+                            </tr>
+                        </thead>
+                        <tbody id="registry-list" class="bg-white divide-y divide-gray-200">
+                            <!-- Los registros se cargarán aquí por Firebase -->
+                            <tr>
+                                <td colspan="11" class="p-4 text-center text-gray-500">Cargando registros...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+        </main>
+    </div>
+</body>
+</html>
